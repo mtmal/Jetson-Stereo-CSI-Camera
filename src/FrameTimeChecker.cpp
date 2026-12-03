@@ -20,6 +20,7 @@
 // SOFTWARE.
 ////////////////////////////////////////////////////////////////////////////////
 
+#include <algorithm>
 #include <cmath>
 #include "FrameTimeChecker.h"
 
@@ -30,12 +31,14 @@ FrameTimeChecker::FrameTimeChecker(const double stdDevMult, unsigned long long c
 
 bool FrameTimeChecker::checkTimes(const double time1, const double time2)
 {
-    bool retVal = (++mCounter <= mCountThres || abs(mMeanValue - (time1 - time2)) <= mStdDevMult * mStd);
+    // std::fabs: an unqualified abs() resolved to the int overload and truncated to whole milliseconds.
+    bool retVal = (++mCounter <= mCountThres || std::fabs(mMeanValue - (time1 - time2)) <= mStdDevMult * mStd);
     if (retVal)
     {
         mMeanValue = 0.99 * mMeanValue + 0.01 * (time1 - time2);
         mMeanValueSq = 0.99 * mMeanValueSq + 0.01 * (time1 - time2) * (time1 - time2);
-        mStd = sqrt(mMeanValueSq - mMeanValue*mMeanValue);
+        // Clamp: rounding can make the variance a tiny negative number, and NaN would reject every pair.
+        mStd = std::sqrt(std::max(0.0, mMeanValueSq - mMeanValue*mMeanValue));
     }
     return retVal;
 }

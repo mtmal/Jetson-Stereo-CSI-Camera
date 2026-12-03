@@ -92,7 +92,9 @@ CSI_StereoCamera::CSI_StereoCamera(const cv::Size& imageSize)
   mFlippedLeft(imageSize, CV_8UC1), mFlippedRight(imageSize, CV_8UC1),
   mDisparityRLCPU(imageSize, CV_8UC1, cv::cuda::HostMem::AllocType::SHARED), 
   mMedianFilter(cv::cuda::createMedianFilter(CV_8UC1, 9)),
-  mStereoBM(cv::cuda::createStereoBM(160))
+  mStereoBM(cv::cuda::createStereoBM(160)),
+  mFresh{false, false},
+  mPairReady(false)
 {
 	mStereoBM->setPreFilterType(1);
 	restartDispFilter(8000.0, 2.0);
@@ -125,6 +127,8 @@ bool CSI_StereoCamera::startCamera(const CameraConfig& lCamConfigs, const Camera
         if (retVal)
         {
             mRequestedRect = lCamConfigs.mRectify & rCamConfigs.mRectify;
+            mFresh[0] = mFresh[1] = false;
+            mPairReady = false;
             retVal = startThread();
 
             if (!retVal)
@@ -302,14 +306,26 @@ void CSI_StereoCamera::computeDisp(const bool filter, const cv::cuda::HostMem& l
 
 void CSI_StereoCamera::update(const CameraData& camData)
 {
-    static std::atomic<int> counter{0};
+    // Called from the left or right camera thread, right after it captured into its own buffer.
+    const int side = (camData.mID[0] == mLCam.getId()) ? 0 : 1;
     ScopedLock lock(mMutex);
 
-    mCamDatas.mTimestamp[camData.mID[0]] = camData.mTimestamp[0];
-    mCamDatas.mImage[camData.mID[0]] = camData.mImage[0];
-    if (++counter % 2 == 0)
+    mCamDatas.mTimestamp[side] = camData.mTimestamp[0];
+    // Deep copy into our preallocated buffer: the camera thread reuses its buffer for the next
+    // frame, so keeping a reference (as before) let the image change while it was being used.
+    cv::Mat dst = mCamDatas.mImage[side].createMatHeader();
+    camData.mImage[0].createMatHeader().copyTo(dst);
+    mFresh[side] = true;
+
+    // Wake the stereo thread once per new left/right pair, not on every second frame from either side.
+    if (mFresh[0] && mFresh[1])
     {
-        sem_post(&mSemaphore);
+        mFresh[0] = mFresh[1] = false;
+        if (!mPairReady)
+        {
+            mPairReady = true;
+            sem_post(&mSemaphore);
+        }
     }
 }
 
@@ -324,19 +340,39 @@ void* CSI_StereoCamera::threadBody()
     camData.mImage = {cv::cuda::HostMem(mImageSize, mLCam.getColour() ? CV_8UC3 : CV_8UC1, cv::cuda::HostMem::AllocType::SHARED),
                       cv::cuda::HostMem(mImageSize, mRCam.getColour() ? CV_8UC3 : CV_8UC1, cv::cuda::HostMem::AllocType::SHARED)};
 
+    struct timespec deadline;
     while (isRunning())
     {
-        if (0 == sem_wait(&mSemaphore))
+        // Timed wait, so stopThread() returns even if the cameras stopped delivering frames.
+        clock_gettime(CLOCK_REALTIME, &deadline);
+        deadline.tv_nsec += 100000000L;
+        if (deadline.tv_nsec >= 1000000000L)
+        {
+            deadline.tv_nsec -= 1000000000L;
+            ++deadline.tv_sec;
+        }
+        if (0 == sem_timedwait(&mSemaphore, &deadline))
         {
             pthread_mutex_lock(&mMutex);
+            if (!mPairReady)
+            {
+                pthread_mutex_unlock(&mMutex);
+                continue;
+            }
+            mPairReady = false;
+            camData.mTimestamp[0] = mCamDatas.mTimestamp[0];
+            camData.mTimestamp[1] = mCamDatas.mTimestamp[1];
             if (mCamDatas.mTimestamp[0] >= 0 && 
                 mCamDatas.mTimestamp[1] >= 0 && 
                 ftc.checkTimes(mCamDatas.mTimestamp[0], mCamDatas.mTimestamp[1]))
             {
                 if (!mRequestedRect)
                 {
-                    mCamDatas.mImage[0].swap(camData.mImage[0]);
-                    mCamDatas.mImage[1].swap(camData.mImage[1]);
+                    // Copy (not swap) so listeners own a stable buffer until notifyListeners returns.
+                    cv::Mat lDst = camData.mImage[0].createMatHeader();
+                    cv::Mat rDst = camData.mImage[1].createMatHeader();
+                    mCamDatas.mImage[0].createMatHeader().copyTo(lDst);
+                    mCamDatas.mImage[1].createMatHeader().copyTo(rDst);
                 }
                 else
                 {
