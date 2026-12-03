@@ -220,6 +220,10 @@ private:
     cv::cuda::HostMem mRectMaps[2][2];
     /** Shared buffers for left and right camera data. */
     CameraData mCamDatas;
+    /** Set when the left/right camera delivered a frame not yet paired (guarded by mMutex). */
+    bool mFresh[2];
+    /** Set when a full pair waits for the stereo thread (guarded by mMutex). */
+    bool mPairReady;
     /** A structure for stereo camera parameters. */
     StereoCamParameters mCamParams;
 };
